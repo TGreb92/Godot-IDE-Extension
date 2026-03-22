@@ -10,6 +10,7 @@ extends EditorPlugin
 const FIND_REFERENCES_PANEL_UI = preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/gui/find_references_panel.tscn")
 const RENAME_SYMBOL_UI = preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/gui/rename_dialog.tscn")
 const FIND_REFERENCES_CONTEXT := preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/find_references_context.gd")
+const ADD_TYPE_CONTEXT := preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/add_type_context.gd")
 
 var _find_references_panel : Control = null
 var _find_references_panel_button : Button = null
@@ -22,6 +23,7 @@ var _rename_symbol_input : InputEventKey = null
 # Menu items
 var _context_menu_plugin : EditorPlugin = null
 var _context_find_references : EditorContextMenuPlugin = null
+var _context_add_type : EditorContextMenuPlugin = null
 
 func _init() -> void:
 	# Initialize shortcuts
@@ -63,15 +65,24 @@ func _enter_tree() -> void:
 	# Set up bottom panel for find references
 	_setup_bottom_panel()
 	
+	# Invalidate type map on script save
+	resource_saved.connect(_on_resource_saved)
+	
 	# Set up context menu
 	_context_find_references = FIND_REFERENCES_CONTEXT.new(self)
 	add_context_menu_plugin(EditorContextMenuPlugin.CONTEXT_SLOT_SCRIPT_EDITOR_CODE, _context_find_references)
+	
+	_context_add_type = ADD_TYPE_CONTEXT.new(self)
+	add_context_menu_plugin(EditorContextMenuPlugin.CONTEXT_SLOT_SCRIPT_EDITOR_CODE, _context_add_type)
 
 func _exit_tree() -> void:
-	# Clean up context menu
+	# Clean up context menus
 	if _context_find_references:
 		remove_context_menu_plugin(_context_find_references)
 		_context_find_references = null
+	if _context_add_type:
+		remove_context_menu_plugin(_context_add_type)
+		_context_add_type = null
 	
 	# Clean up bottom panel
 	if is_instance_valid(_find_references_panel):
@@ -87,6 +98,13 @@ func _exit_tree() -> void:
 	
 	if IDE.debug:
 		print("[Symbol Navigator] Plugin deactivated")
+
+func _on_resource_saved(resource: Resource) -> void:
+	if resource is Script:
+		if is_instance_valid(_find_references_panel):
+			var resolver = _find_references_panel.get(&"_type_resolver")
+			if resolver and resolver.has_method(&"invalidate"):
+				resolver.invalidate()
 
 func _input(event: InputEvent) -> void:
 	if not event.is_pressed():

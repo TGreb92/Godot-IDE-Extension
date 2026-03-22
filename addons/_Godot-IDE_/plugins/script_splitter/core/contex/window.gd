@@ -24,6 +24,8 @@ func _init(context : String, handle : Callable, validator : Callable, icon : Tex
 		add_menu_shortcut(SHORTCUT, handle)
 
 func _popup_menu(paths : Variant) -> void:
+	if !IDE.is_context_menu_visible(CONTEXT):
+		return
 	if VALIDATOR.is_valid():
 		if !VALIDATOR.call(paths):
 			return

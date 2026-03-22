@@ -121,7 +121,7 @@ placeholder_text = "Class name or res://path/to/script.gd"
 
 [node name="CheckTypesCheck" type="CheckBox" parent="MainContainer/OriginSection"]
 layout_mode = 2
-tooltip_text = "Filter results by type. Only works with explicitly typed variables (e.g. var x : Player). Cannot infer types from untyped assignments."
+tooltip_text = "Filter results by type. Works with typed variables (var x : Player), typed parameters, and variables assigned from methods with return types (var x := get_player()). Cannot infer types from untyped assignments without return types."
 text = "Strict Types"
 
 [node name="AnnotateCheck" type="CheckBox" parent="MainContainer/OriginSection"]

@@ -19,6 +19,8 @@ func _translate(_str : String) -> String:
 	return _str
 
 func _popup_menu(_paths : PackedStringArray) -> void:
+	if !IDE.is_context_menu_visible("Sub-Split"):
+		return
 	var sc : ScriptEditor = EditorInterface.get_script_editor()
 	
 	if !is_instance_valid(sc.get_current_script()):

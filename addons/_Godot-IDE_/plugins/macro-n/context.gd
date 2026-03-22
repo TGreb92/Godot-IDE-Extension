@@ -22,7 +22,8 @@ func _popup_menu(_paths : PackedStringArray) -> void:
 	var txt : String = controller.execute()
 	if txt.is_empty():
 		return
-	add_context_menu_item("Macro-N", _on_save.bind(txt), INTERFACE_SCRIPT)
+	if IDE.is_context_menu_visible("Macro-N"):
+		add_context_menu_item("Macro-N", _on_save.bind(txt), INTERFACE_SCRIPT)
 	
 func _on_save(_variant : Variant, text : String) -> void:
 	_helper.call(&"half_life", text, -1)

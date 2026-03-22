@@ -49,4 +49,5 @@ func callback(input : Object) -> void:
 	virtual_popup.popup_centered.call_deferred()
 
 func _popup_menu(_paths : PackedStringArray) -> void:
-	add_context_menu_item("Override Virtual Functions", callback, ICON)
+	if IDE.is_context_menu_visible("Override Virtual Functions"):
+		add_context_menu_item("Override Virtual Functions", callback, ICON)

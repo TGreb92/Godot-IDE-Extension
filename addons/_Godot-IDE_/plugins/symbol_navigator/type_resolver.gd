@@ -17,6 +17,8 @@ var _file_to_class := {}
 var _inheritance := {}
 # class_name -> { methods: Array[String], properties: Array[String], signals: Array[String] }
 var _class_members := {}
+# class_name -> { method_name: return_type }
+var _method_return_types : Dictionary = {}
 # file_path -> Array[Dictionary] of typed variables { name, type, line }
 var _file_typed_vars := {}
 # Known enum names (treated as types)
@@ -34,6 +36,8 @@ var _regex_typed_param : RegEx
 var _regex_for_typed : RegEx
 var _regex_return_type : RegEx
 var _regex_enum : RegEx
+var _regex_inferred_var : RegEx
+var _regex_var_assignment : RegEx
 
 func _init() -> void:
 	_regex_class_name = RegEx.new()
@@ -66,12 +70,21 @@ func _init() -> void:
 	_regex_enum = RegEx.new()
 	_regex_enum.compile("^enum\\s+(\\w+)\\s*\\{")
 
+	# var x := method() or var x = method()
+	_regex_inferred_var = RegEx.new()
+	_regex_inferred_var.compile("^var\\s+(\\w+)\\s*:?=\\s*(\\w+)\\s*\\(")
+
+	# var x := other_var or var x = other_var (no parentheses — variable assignment)
+	_regex_var_assignment = RegEx.new()
+	_regex_var_assignment.compile("^var\\s+(\\w+)\\s*:?=\\s*(\\w+)\\s*$")
+
 
 func build_type_map() -> void:
 	_class_to_file.clear()
 	_file_to_class.clear()
 	_inheritance.clear()
 	_class_members.clear()
+	_method_return_types.clear()
 	_file_typed_vars.clear()
 	_known_enums.clear()
 	_enum_values.clear()
@@ -213,6 +226,7 @@ func _parse_file(file_path: String) -> void:
 	var properties : Array[String] = []
 	var signals_list : Array[String] = []
 	var typed_vars : Array[Dictionary] = []
+	var return_types : Dictionary = {}
 
 	for line_idx in lines.size():
 		var line : String = lines[line_idx].strip_edges()
@@ -251,11 +265,14 @@ func _parse_file(file_path: String) -> void:
 		# func (check return type too)
 		match_result = _regex_func.search(line)
 		if match_result:
-			methods.append(match_result.get_string(1))
-			# Check return type
+			var method_name : String = match_result.get_string(1)
+			methods.append(method_name)
+			# Track return type for this method
 			var return_match : RegExMatch = _regex_return_type.search(line)
 			if return_match:
-				pass  # Return types tracked but not as vars
+				var return_type : String = return_match.get_string(1)
+				if !return_types.has(method_name):
+					return_types[method_name] = return_type
 
 			# Check typed parameters
 			var func_start := line.find("(")
@@ -282,10 +299,30 @@ func _parse_file(file_path: String) -> void:
 			})
 			continue
 
-		# plain var
+		# plain var — check for inferred type from method call
 		match_result = _regex_var.search(line)
 		if match_result:
-			properties.append(match_result.get_string(1))
+			var var_name : String = match_result.get_string(1)
+			properties.append(var_name)
+			# Check if assigned from a method call: var x := method() or var x = method()
+			var inferred_match : RegExMatch = _regex_inferred_var.search(line)
+			if inferred_match:
+				var called_method : String = inferred_match.get_string(2)
+				typed_vars.append({
+					"name": var_name,
+					"type": "__infer__:" + called_method,
+					"line": line_idx
+				})
+			else:
+				# Check if assigned from another variable: var x := other_var
+				var assign_match : RegExMatch = _regex_var_assignment.search(line)
+				if assign_match:
+					var source_var : String = assign_match.get_string(2)
+					typed_vars.append({
+						"name": var_name,
+						"type": "__infer_var__:" + source_var,
+						"line": line_idx
+					})
 			continue
 
 		# for loop typed var
@@ -314,8 +351,41 @@ func _parse_file(file_path: String) -> void:
 		"signals": signals_list
 	}
 
-	if not typed_vars.is_empty():
-		_file_typed_vars[file_path] = typed_vars
+	if not return_types.is_empty():
+		_method_return_types[resolved_name] = return_types
+
+	# Resolve inferred types from method calls first
+	for entry in typed_vars:
+		var entry_type : String = entry["type"]
+		if entry_type.begins_with("__infer__:"):
+			var called_method : String = entry_type.substr(10)
+			var resolved_type := _resolve_method_return_type(resolved_name, extends_found, called_method, return_types)
+			if !resolved_type.is_empty():
+				entry["type"] = resolved_type
+			else:
+				entry["type"] = ""
+
+	# Then resolve variable-to-variable assignments (may chain from method inferences)
+	for entry in typed_vars:
+		var entry_type : String = entry["type"]
+		if entry_type.begins_with("__infer_var__:"):
+			var source_var : String = entry_type.substr(14)
+			var resolved_type := ""
+			# Look up source variable's type in already-resolved typed_vars
+			for other_entry in typed_vars:
+				if other_entry["name"] == source_var and other_entry["line"] <= entry["line"]:
+					if !other_entry["type"].begins_with("__infer"):
+						resolved_type = other_entry["type"]
+			entry["type"] = resolved_type
+
+	# Remove entries with empty types (unresolved inferences)
+	var clean_vars : Array[Dictionary] = []
+	for entry in typed_vars:
+		if !entry["type"].is_empty():
+			clean_vars.append(entry)
+
+	if not clean_vars.is_empty():
+		_file_typed_vars[file_path] = clean_vars
 
 
 func _class_defines_symbol(class_name_to_check: String, symbol: String) -> bool:
@@ -336,6 +406,77 @@ func _class_defines_symbol(class_name_to_check: String, symbol: String) -> bool:
 			return true
 
 	return false
+
+
+func resolve_method_return_type_for_class(class_name_ref: String, method_name: String) -> String:
+	# Public method to look up a method's return type on a specific class
+	if not _is_built:
+		build_type_map()
+	# Check custom classes
+	if _method_return_types.has(class_name_ref):
+		if _method_return_types[class_name_ref].has(method_name):
+			return _method_return_types[class_name_ref][method_name]
+	# Walk inheritance
+	var parent : String = _get_parent_class(class_name_ref)
+	var visited : Dictionary = {}
+	while !parent.is_empty() and !visited.has(parent):
+		visited[parent] = true
+		if _method_return_types.has(parent):
+			if _method_return_types[parent].has(method_name):
+				return _method_return_types[parent][method_name]
+		if ClassDB.class_exists(parent):
+			if ClassDB.class_has_method(parent, method_name):
+				return _get_classdb_method_return_type(parent, method_name)
+			parent = ClassDB.get_parent_class(parent)
+		else:
+			parent = _get_parent_class(parent)
+	# Check ClassDB directly
+	if ClassDB.class_exists(class_name_ref) and ClassDB.class_has_method(class_name_ref, method_name):
+		return _get_classdb_method_return_type(class_name_ref, method_name)
+	return ""
+
+
+func _resolve_method_return_type(current_class: String, extends_class: String, method_name: String, local_return_types: Dictionary) -> String:
+	# Check local methods first
+	if local_return_types.has(method_name):
+		return local_return_types[method_name]
+	# Check already-parsed classes in the inheritance chain
+	if _method_return_types.has(current_class):
+		if _method_return_types[current_class].has(method_name):
+			return _method_return_types[current_class][method_name]
+	# Walk up inheritance
+	var parent := extends_class
+	var visited : Dictionary = {}
+	while !parent.is_empty() and !visited.has(parent):
+		visited[parent] = true
+		if _method_return_types.has(parent):
+			if _method_return_types[parent].has(method_name):
+				return _method_return_types[parent][method_name]
+		# Check ClassDB for built-in method return types
+		if ClassDB.class_exists(parent):
+			if ClassDB.class_has_method(parent, method_name):
+				var resolved_return_type : String = _get_classdb_method_return_type(parent, method_name)
+				if !resolved_return_type.is_empty():
+					return resolved_return_type
+			parent = ClassDB.get_parent_class(parent)
+		else:
+			parent = _get_parent_class(parent)
+	return ""
+
+func _get_classdb_method_return_type(class_name_to_check: String, method_name: String) -> String:
+	# Get return type from ClassDB method list
+	var method_list : Array[Dictionary] = ClassDB.class_get_method_list(class_name_to_check)
+	for method_info in method_list:
+		if method_info["name"] == method_name:
+			var return_info : Dictionary = method_info.get("return", {})
+			var type_id : int = return_info.get("type", 0)
+			if type_id == TYPE_OBJECT:
+				var type_class : String = return_info.get("class_name", "")
+				if !type_class.is_empty():
+					return type_class
+			elif type_id > 0:
+				return type_string(type_id)
+	return ""
 
 
 func get_enum_for_value(value_name: String) -> String:

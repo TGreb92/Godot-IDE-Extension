@@ -159,6 +159,19 @@ static func get_menu_button() -> MenuButton:
 
 
 # =============================================================================	
+#region CONTEXT_MENU
+static func is_context_menu_visible(item_name : String) -> bool:
+	var value : Variant = get_config("context_menu", item_name)
+	if value is bool:
+		return value
+	return true
+
+static func set_context_menu_visible(item_name : String, visible : bool) -> void:
+	set_config("context_menu", item_name, visible)
+#endregion
+
+
+# =============================================================================	
 #region DEV_CONFIG
 static func set_config(plugin_name : String, config_name : String, value : Variant) -> void:
 	var editor : EditorSettings = EditorInterface.get_editor_settings()

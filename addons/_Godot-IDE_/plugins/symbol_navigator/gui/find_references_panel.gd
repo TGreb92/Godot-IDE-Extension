@@ -1107,12 +1107,14 @@ func _highlight_symbol_in_line(line: String, symbol: String) -> String:
 	return highlighted
 
 func _on_check_types_toggled(pressed: bool) -> void:
-	IDE.set_config("symbol_navigator", "check_types", pressed)
+	_check_types = pressed
+	IDE.set_config("symbol_navigator", "check_types", _check_types)
 	if not _current_symbol.is_empty():
 		_perform_search()
 
 func _on_annotate_toggled(pressed: bool) -> void:
-	IDE.set_config("symbol_navigator", "annotate", pressed)
+	_annotate = pressed
+	IDE.set_config("symbol_navigator", "annotate", _annotate)
 	if not _current_symbol.is_empty():
 		_perform_search()
 

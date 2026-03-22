@@ -10,6 +10,19 @@ extends IDE
 
 var _plugins : Array[EditorPlugin] = []
 var _enable_plugins : Dictionary = {}
+var _context_menu_submenu : PopupMenu = null
+
+const CONTEXT_MENU_ITEMS : Array[String] = [
+	"Find References",
+	"Add Type Annotation",
+	"Override Virtual Functions",
+	"Macro-N",
+	"Add Split Column",
+	"Add Split Row",
+	"Remove Split Column",
+	"Remove Split Row",
+	"Sub-Split",
+]
 
 func _ready() -> void:
 	debug = false
@@ -178,6 +191,7 @@ func _load_plugins(path : String) -> void:
 			IDE._menu.text = "Godot-IDE"
 			root.add_child(_menu)
 			root.move_child(_menu, mini(1, root.get_child_count() - 1))
+			_setup_context_menu_submenu()
 			
 	if !DirAccess.dir_exists_absolute(path):
 		path = path.get_base_dir().get_file()
@@ -249,7 +263,29 @@ func _load_plugins(path : String) -> void:
 	print("[Godot-IDE Extension]")
 	if authors.size() > 0:
 		print("> Plugin Contributors: {0}".format([", ".join(authors)]))
+
+func _setup_context_menu_submenu() -> void:
+	if !is_instance_valid(IDE._menu):
+		return
+	var main_popup : PopupMenu = IDE._menu.get_popup()
+	_context_menu_submenu = PopupMenu.new()
+	_context_menu_submenu.name = "ContextMenuSettings"
+	_context_menu_submenu.hide_on_checkable_item_selection = false
 	
+	for i in range(CONTEXT_MENU_ITEMS.size()):
+		var item_name : String = CONTEXT_MENU_ITEMS[i]
+		_context_menu_submenu.add_check_item(item_name, i)
+		_context_menu_submenu.set_item_checked(i, IDE.is_context_menu_visible(item_name))
+	
+	_context_menu_submenu.id_pressed.connect(_on_context_menu_toggled)
+	main_popup.add_child(_context_menu_submenu)
+	main_popup.add_submenu_item("Context Menu Items", "ContextMenuSettings")
+
+func _on_context_menu_toggled(id : int) -> void:
+	var item_name : String = CONTEXT_MENU_ITEMS[id]
+	var is_checked : bool = _context_menu_submenu.is_item_checked(id)
+	_context_menu_submenu.set_item_checked(id, !is_checked)
+	IDE.set_context_menu_visible(item_name, !is_checked)
 		
 func _sugar_godot(dir : String, col : String = "blue") -> void:
 	if !ProjectSettings.has_setting("file_customization/folder_colors"):

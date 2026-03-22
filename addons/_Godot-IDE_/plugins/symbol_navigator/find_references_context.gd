@@ -15,7 +15,8 @@ func _init(plugin : EditorPlugin) -> void:
 	_plugin = plugin
 
 func _popup_menu(_paths : PackedStringArray) -> void:
-	add_context_menu_item("Find References", _on_find_references, SEARCH_ICON)
+	if IDE.is_context_menu_visible("Find References"):
+		add_context_menu_item("Find References", _on_find_references, SEARCH_ICON)
 
 func _on_find_references(_arg : Variant) -> void:
 	if !is_instance_valid(_plugin):
