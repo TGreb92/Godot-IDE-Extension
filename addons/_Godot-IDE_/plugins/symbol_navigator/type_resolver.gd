@@ -19,6 +19,10 @@ var _inheritance := {}
 var _class_members := {}
 # file_path -> Array[Dictionary] of typed variables { name, type, line }
 var _file_typed_vars := {}
+# Known enum names (treated as types)
+var _known_enums : Dictionary = {}
+# Enum value -> enum name (e.g. "UP" -> "testEnum")
+var _enum_values : Dictionary = {}
 
 var _regex_class_name : RegEx
 var _regex_extends : RegEx
@@ -29,6 +33,7 @@ var _regex_typed_var : RegEx
 var _regex_typed_param : RegEx
 var _regex_for_typed : RegEx
 var _regex_return_type : RegEx
+var _regex_enum : RegEx
 
 func _init() -> void:
 	_regex_class_name = RegEx.new()
@@ -58,6 +63,9 @@ func _init() -> void:
 	_regex_return_type = RegEx.new()
 	_regex_return_type.compile("^(?:static\\s+)?func\\s+\\w+\\s*\\([^)]*\\)\\s*->\\s*(\\w+)")
 
+	_regex_enum = RegEx.new()
+	_regex_enum.compile("^enum\\s+(\\w+)\\s*\\{")
+
 
 func build_type_map() -> void:
 	_class_to_file.clear()
@@ -65,6 +73,8 @@ func build_type_map() -> void:
 	_inheritance.clear()
 	_class_members.clear()
 	_file_typed_vars.clear()
+	_known_enums.clear()
+	_enum_values.clear()
 
 	var fs : EditorFileSystem = EditorInterface.get_resource_filesystem()
 	if not fs:
@@ -92,6 +102,9 @@ func get_class_for_file(file_path: String) -> String:
 	var fallback_name := file_path.get_file().get_basename()
 	return fallback_name
 
+
+func is_known_type(name: String) -> bool:
+	return _class_to_file.has(name) or ClassDB.class_exists(name) or _known_enums.has(name)
 
 func inherits_from(child_class: String, parent_class: String) -> bool:
 	if child_class == parent_class:
@@ -226,6 +239,15 @@ func _parse_file(file_path: String) -> void:
 			signals_list.append(match_result.get_string(1))
 			continue
 
+		# enum
+		match_result = _regex_enum.search(line)
+		if match_result:
+			var enum_name : String = match_result.get_string(1)
+			_known_enums[enum_name] = file_path
+			# Extract enum values from the line (and subsequent lines if multi-line)
+			_parse_enum_values(enum_name, line, lines, line_idx)
+			continue
+
 		# func (check return type too)
 		match_result = _regex_func.search(line)
 		if match_result:
@@ -314,6 +336,52 @@ func _class_defines_symbol(class_name_to_check: String, symbol: String) -> bool:
 			return true
 
 	return false
+
+
+func get_enum_for_value(value_name: String) -> String:
+	# Returns the enum name that contains this value, or empty if not an enum value.
+	if _enum_values.has(value_name):
+		return _enum_values[value_name]
+	return ""
+
+func get_qualified_enum_name(value_name: String) -> String:
+	# Returns "EnumName.VALUE" if the value belongs to a known enum.
+	var enum_name := get_enum_for_value(value_name)
+	if !enum_name.is_empty():
+		return enum_name + "." + value_name
+	return ""
+
+func _parse_enum_values(enum_name: String, first_line: String, all_lines: PackedStringArray, start_idx: int) -> void:
+	# Collect the full enum body (may span multiple lines)
+	var body := ""
+	var brace_start := first_line.find("{")
+	if brace_start < 0:
+		return
+	body = first_line.substr(brace_start + 1)
+	
+	# If closing brace is on the same line
+	if "}" in body:
+		body = body.substr(0, body.find("}"))
+	else:
+		# Multi-line enum: read until closing brace
+		var idx := start_idx + 1
+		while idx < all_lines.size():
+			var next_line : String = all_lines[idx]
+			if "}" in next_line:
+				body += " " + next_line.substr(0, next_line.find("}"))
+				break
+			body += " " + next_line
+			idx += 1
+	
+	# Parse comma-separated values (handle "VALUE = 0" assignments)
+	var parts := body.split(",")
+	for part in parts:
+		var value_name := part.strip_edges()
+		# Remove assignment (e.g. "UP = 0")
+		if "=" in value_name:
+			value_name = value_name.substr(0, value_name.find("=")).strip_edges()
+		if !value_name.is_empty() and value_name.is_valid_identifier():
+			_enum_values[value_name] = enum_name
 
 
 func get_parent_class(class_name_to_check: String) -> String:

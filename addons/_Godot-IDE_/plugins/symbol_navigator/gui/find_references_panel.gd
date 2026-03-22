@@ -41,6 +41,7 @@ var _check_types : bool = false
 var _type_resolver = null
 var _type_filter = null
 var _annotate : bool = true
+var _is_type_name_search : bool = false
 
 # Reference classification icons
 const ICON_METHOD := preload("res://addons/_Godot-IDE_/shared_resources/MemberMethod.svg")
@@ -551,6 +552,7 @@ func _perform_search() -> void:
 	
 	_update_status("Searching for references...")
 	_clear_results()
+	_is_type_name_search = false
 	
 	# Perform the actual search
 	_search_in_project()
@@ -663,6 +665,10 @@ func _find_symbol_in_line(line: String, symbol: String) -> Array[int]:
 	for result in results:
 		var match_pos = result.get_start()
 		
+		# Skip matches inside string literals
+		if _is_position_in_string(line, match_pos):
+			continue
+		
 		# Additional context-aware filtering (only for word boundary mode)
 		if _match_mode == MatchMode.WORD_BOUNDARY:
 			if _is_valid_symbol_context(line, match_pos, symbol):
@@ -720,6 +726,22 @@ func _is_in_string_literal(line: String, symbol: String) -> bool:
 	
 	# If we find the symbol and we're currently in a string, it's probably a false positive
 	return (in_string or in_triple_string) and symbol in line
+
+func _is_position_in_string(line: String, position: int) -> bool:
+	# Check if a specific character position is inside a string literal.
+	var in_string := false
+	var quote_char := ""
+	for i in range(mini(position, line.length())):
+		var current_char := line[i]
+		if in_string:
+			if current_char == quote_char and (i == 0 or line[i - 1] != "\\"):
+				in_string = false
+				quote_char = ""
+		else:
+			if current_char == '"' or current_char == "'":
+				in_string = true
+				quote_char = current_char
+	return in_string
 
 # Check if the symbol appears in a valid context
 func _is_valid_symbol_context(line: String, position: int, symbol: String) -> bool:
@@ -1178,21 +1200,39 @@ func _apply_type_filter() -> void:
 		_update_status("Building type map...")
 		_type_resolver.build_type_map()
 	
+	# Check if the symbol is a type name — if so, skip member filtering
+	_is_type_name_search = _type_resolver.is_known_type(_current_symbol)
+	if _is_type_name_search:
+		return
+	
+	# Check if the symbol is an enum value — auto-qualify and re-search
+	if !_current_symbol.contains("."):
+		var qualified_name : String = _type_resolver.get_qualified_enum_name(_current_symbol)
+		if !qualified_name.is_empty():
+			# Re-search with qualified name
+			_current_symbol = qualified_name
+			if search_bar:
+				search_bar.text = qualified_name
+			_search_results.clear()
+			_search_in_project()
+			_is_type_name_search = true
+			return
+	
 	var current_file := _get_origin_file()
-	print("[Type Filter] Origin file: ", current_file)
 	
 	var origin_type : String = _type_resolver.find_origin_type(_current_symbol, current_file)
-	print("[Type Filter] Origin type for '%s': '%s'" % [_current_symbol, origin_type])
 	if origin_type.is_empty():
 		_update_status("Could not determine origin type for '%s'" % _current_symbol)
 		return
 	
-	var before_count := _search_results.size()
 	var filtered : Array[Dictionary] = _type_filter.filter_results(_search_results, _current_symbol, origin_type, _type_resolver)
-	print("[Type Filter] Before: %d, After: %d" % [before_count, filtered.size()])
 	_search_results = filtered
 
 func _classify_reference(line_content: String, symbol: String) -> String:
+	# If searching for a type name, classify how the type is used
+	if _is_type_name_search:
+		return _classify_type_usage(line_content, symbol)
+	
 	# Classify a reference by its declaration type.
 	var trimmed := line_content.strip_edges()
 	var escaped := _escape_regex_string(symbol)
@@ -1227,6 +1267,46 @@ func _classify_reference(line_content: String, symbol: String) -> String:
 		return "constant"
 	return ""
 
+func _classify_type_usage(line_content: String, type_name: String) -> String:
+	# Classify how a type name is used in a line.
+	var trimmed := line_content.strip_edges()
+	var escaped := _escape_regex_string(type_name)
+	var regex := RegEx.new()
+	
+	# Enum declaration
+	if regex.compile("^enum\\s+" + escaped + "\\s*\\{") == OK and regex.search(trimmed):
+		return "type_decl"
+	# class_name declaration
+	if regex.compile("^class_name\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "type_decl"
+	# extends
+	if regex.compile("^extends\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "extends"
+	# Instantiation: TypeName.new()
+	if regex.compile(escaped + "\\.new\\s*\\(") == OK and regex.search(trimmed):
+		return "instantiation"
+	# Enum value access: TypeName.VALUE
+	if regex.compile(escaped + "\\.\\w+") == OK and regex.search(trimmed):
+		return "enum_access"
+	# Return type: -> TypeName
+	if regex.compile("->\\s*" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "return_type"
+	# Type hint: : TypeName (var, param, for)
+	if regex.compile(":\\s*" + escaped + "\\b") == OK and regex.search(trimmed):
+		# Distinguish parameter vs variable type hint
+		if regex.compile("^(?:static\\s+)?func\\s+") == OK and regex.search(trimmed):
+			return "param_type"
+		if regex.compile("^for\\s+") == OK and regex.search(trimmed):
+			return "param_type"
+		return "type_hint"
+	# is TypeName (type check)
+	if regex.compile("\\bis\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "type_check"
+	# as TypeName (cast)
+	if regex.compile("\\bas\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "cast"
+	return ""
+
 func _get_classification_icon(ref_tag: String) -> Texture:
 	match ref_tag:
 		"method":
@@ -1245,6 +1325,25 @@ func _get_classification_icon(ref_tag: String) -> Texture:
 			return ICON_ANNOTATION
 		"onready":
 			return ICON_ANNOTATION
+		# Type usage icons
+		"type_decl":
+			return ICON_CONSTANT
+		"extends":
+			return ICON_OVERRIDE
+		"instantiation":
+			return ICON_METHOD
+		"return_type":
+			return ICON_METHOD
+		"param_type":
+			return ICON_PROPERTY
+		"type_hint":
+			return ICON_PROPERTY
+		"type_check":
+			return ICON_CONSTANT
+		"cast":
+			return ICON_CONSTANT
+		"enum_access":
+			return ICON_CONSTANT
 
 	return null
 
@@ -1266,6 +1365,25 @@ func _get_classification_color(ref_tag: String) -> Color:
 			return Color(0.6, 0.9, 0.8)
 		"onready":
 			return Color(0.6, 0.9, 0.8)
+		# Type usage colors
+		"type_decl":
+			return Color(1.0, 0.9, 0.4)
+		"extends":
+			return Color(0.6, 0.8, 1.0)
+		"instantiation":
+			return Color(1.0, 0.7, 0.4)
+		"return_type":
+			return Color(0.7, 0.9, 0.7)
+		"param_type":
+			return Color(0.7, 0.9, 0.7)
+		"type_hint":
+			return Color(0.8, 1.0, 0.6)
+		"type_check":
+			return Color(0.9, 0.8, 1.0)
+		"cast":
+			return Color(0.9, 0.8, 1.0)
+		"enum_access":
+			return Color(0.9, 0.6, 0.6)
 
 	return Color(0.9, 0.9, 0.9)
 
