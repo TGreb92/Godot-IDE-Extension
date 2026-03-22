@@ -9,6 +9,7 @@ extends EditorPlugin
 
 const FIND_REFERENCES_PANEL_UI = preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/gui/find_references_panel.tscn")
 const RENAME_SYMBOL_UI = preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/gui/rename_dialog.tscn")
+const FIND_REFERENCES_CONTEXT := preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/find_references_context.gd")
 
 var _find_references_panel : Control = null
 var _find_references_panel_button : Button = null
@@ -20,6 +21,7 @@ var _rename_symbol_input : InputEventKey = null
 
 # Menu items
 var _context_menu_plugin : EditorPlugin = null
+var _context_find_references : EditorContextMenuPlugin = null
 
 func _init() -> void:
 	# Initialize shortcuts
@@ -60,8 +62,17 @@ func _enter_tree() -> void:
 	
 	# Set up bottom panel for find references
 	_setup_bottom_panel()
+	
+	# Set up context menu
+	_context_find_references = FIND_REFERENCES_CONTEXT.new(self)
+	add_context_menu_plugin(EditorContextMenuPlugin.CONTEXT_SLOT_SCRIPT_EDITOR_CODE, _context_find_references)
 
 func _exit_tree() -> void:
+	# Clean up context menu
+	if _context_find_references:
+		remove_context_menu_plugin(_context_find_references)
+		_context_find_references = null
+	
 	# Clean up bottom panel
 	if is_instance_valid(_find_references_panel):
 		remove_control_from_bottom_panel(_find_references_panel)

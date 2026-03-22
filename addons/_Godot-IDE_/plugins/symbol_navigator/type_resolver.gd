@@ -1,0 +1,330 @@
+@tool
+extends RefCounted
+# =============================================================================	
+# Author: TGreb92
+# Symbol Navigator
+#
+# Type resolver - scans project .gd files to build a type map for inheritance-aware filtering
+# =============================================================================	
+
+var _is_built := false
+
+# class_name -> file_path
+var _class_to_file := {}
+# file_path -> class_name (or filename fallback)
+var _file_to_class := {}
+# class_name -> extends class_name
+var _inheritance := {}
+# class_name -> { methods: Array[String], properties: Array[String], signals: Array[String] }
+var _class_members := {}
+# file_path -> Array[Dictionary] of typed variables { name, type, line }
+var _file_typed_vars := {}
+
+var _regex_class_name : RegEx
+var _regex_extends : RegEx
+var _regex_func : RegEx
+var _regex_var : RegEx
+var _regex_signal : RegEx
+var _regex_typed_var : RegEx
+var _regex_typed_param : RegEx
+var _regex_for_typed : RegEx
+var _regex_return_type : RegEx
+
+func _init() -> void:
+	_regex_class_name = RegEx.new()
+	_regex_class_name.compile("^class_name\\s+(\\w+)")
+
+	_regex_extends = RegEx.new()
+	_regex_extends.compile("^extends\\s+(\\w+)")
+
+	_regex_func = RegEx.new()
+	_regex_func.compile("^(?:static\\s+)?func\\s+(\\w+)\\s*\\(")
+
+	_regex_var = RegEx.new()
+	_regex_var.compile("^(?:@export(?:\\([^)]*\\))?\\s+|@onready\\s+)*var\\s+(\\w+)")
+
+	_regex_signal = RegEx.new()
+	_regex_signal.compile("^signal\\s+(\\w+)")
+
+	_regex_typed_var = RegEx.new()
+	_regex_typed_var.compile("^(?:@export(?:\\([^)]*\\))?\\s+|@onready\\s+)*var\\s+(\\w+)\\s*:\\s*(\\w+)")
+
+	_regex_typed_param = RegEx.new()
+	_regex_typed_param.compile("(\\w+)\\s*:\\s*(\\w+)")
+
+	_regex_for_typed = RegEx.new()
+	_regex_for_typed.compile("^\\s*for\\s+(\\w+)\\s*:\\s*(\\w+)\\s+in\\b")
+
+	_regex_return_type = RegEx.new()
+	_regex_return_type.compile("^(?:static\\s+)?func\\s+\\w+\\s*\\([^)]*\\)\\s*->\\s*(\\w+)")
+
+
+func build_type_map() -> void:
+	_class_to_file.clear()
+	_file_to_class.clear()
+	_inheritance.clear()
+	_class_members.clear()
+	_file_typed_vars.clear()
+
+	var fs : EditorFileSystem = EditorInterface.get_resource_filesystem()
+	if not fs:
+		_is_built = true
+		return
+
+	var root : EditorFileSystemDirectory = fs.get_filesystem()
+	if root:
+		_scan_directory(root)
+
+	_is_built = true
+
+
+func invalidate() -> void:
+	_is_built = false
+
+
+func is_built() -> bool:
+	return _is_built
+
+
+func get_class_for_file(file_path: String) -> String:
+	if _file_to_class.has(file_path):
+		return _file_to_class[file_path]
+	var fallback_name := file_path.get_file().get_basename()
+	return fallback_name
+
+
+func inherits_from(child_class: String, parent_class: String) -> bool:
+	if child_class == parent_class:
+		return true
+
+	# Check custom inheritance chain
+	var current := child_class
+	var visited := {}
+	while _inheritance.has(current):
+		current = _inheritance[current]
+		if current == parent_class:
+			return true
+		if visited.has(current):
+			break
+		visited[current] = true
+
+	# Check if we reached a built-in class; continue with ClassDB
+	if ClassDB.class_exists(current):
+		if ClassDB.is_parent_class(current, parent_class):
+			return true
+
+	# Also check if child_class itself is built-in
+	if ClassDB.class_exists(child_class):
+		if ClassDB.is_parent_class(child_class, parent_class):
+			return true
+
+	return false
+
+
+func find_origin_type(symbol: String, current_file: String) -> String:
+	if not _is_built:
+		build_type_map()
+
+	# First check the current file's class
+	var current_class := get_class_for_file(current_file)
+	if _class_defines_symbol(current_class, symbol):
+		return current_class
+
+	# Walk up inheritance from current file's class
+	var parent := _get_parent_class(current_class)
+	while not parent.is_empty():
+		if _class_defines_symbol(parent, symbol):
+			return parent
+		parent = _get_parent_class(parent)
+
+	# Search all known classes
+	for known_class in _class_members:
+		if _class_defines_symbol(known_class, symbol):
+			return known_class
+
+	# Check built-in classes via ClassDB
+	var base_class := current_class
+	while not base_class.is_empty():
+		if ClassDB.class_exists(base_class):
+			if ClassDB.class_has_method(base_class, symbol) or ClassDB.class_has_signal(base_class, symbol):
+				return base_class
+		base_class = _get_parent_class(base_class)
+
+	return ""
+
+
+func resolve_variable_type(file_path: String, var_name: String, context_line: int) -> String:
+	if not _is_built:
+		build_type_map()
+
+	if _file_typed_vars.has(file_path):
+		var typed_vars : Array = _file_typed_vars[file_path]
+		var best_match := ""
+		var best_line := -1
+		for entry in typed_vars:
+			if entry["name"] == var_name and entry["line"] <= context_line:
+				if entry["line"] > best_line:
+					best_line = entry["line"]
+					best_match = entry["type"]
+
+		if not best_match.is_empty():
+			return best_match
+
+	return ""
+
+
+func _scan_directory(dir: EditorFileSystemDirectory) -> void:
+	# Scan files
+	for i in dir.get_file_count():
+		var file_path := dir.get_file_path(i)
+		if file_path.ends_with(".gd"):
+			_parse_file(file_path)
+
+	# Recurse subdirectories
+	for i in dir.get_subdir_count():
+		_scan_directory(dir.get_subdir(i))
+
+
+func _parse_file(file_path: String) -> void:
+	var file := FileAccess.open(file_path, FileAccess.READ)
+	if not file:
+		return
+
+	var content := file.get_as_text()
+	file.close()
+
+	var lines := content.split("\n")
+	var class_name_found := ""
+	var extends_found := ""
+	var methods : Array[String] = []
+	var properties : Array[String] = []
+	var signals_list : Array[String] = []
+	var typed_vars : Array[Dictionary] = []
+
+	for line_idx in lines.size():
+		var line : String = lines[line_idx].strip_edges()
+
+		# Skip comments and empty lines
+		if line.begins_with("#") or line.is_empty():
+			continue
+
+		# class_name
+		var match_result : RegExMatch = _regex_class_name.search(line)
+		if match_result:
+			class_name_found = match_result.get_string(1)
+			continue
+
+		# extends
+		match_result = _regex_extends.search(line)
+		if match_result:
+			extends_found = match_result.get_string(1)
+			continue
+
+		# signal
+		match_result = _regex_signal.search(line)
+		if match_result:
+			signals_list.append(match_result.get_string(1))
+			continue
+
+		# func (check return type too)
+		match_result = _regex_func.search(line)
+		if match_result:
+			methods.append(match_result.get_string(1))
+			# Check return type
+			var return_match : RegExMatch = _regex_return_type.search(line)
+			if return_match:
+				pass  # Return types tracked but not as vars
+
+			# Check typed parameters
+			var func_start := line.find("(")
+			var func_end := line.rfind(")")
+			if func_start >= 0 and func_end > func_start:
+				var params_str := line.substr(func_start + 1, func_end - func_start - 1)
+				var param_matches := _regex_typed_param.search_all(params_str)
+				for param_match in param_matches:
+					typed_vars.append({
+						"name": param_match.get_string(1),
+						"type": param_match.get_string(2),
+						"line": line_idx
+					})
+			continue
+
+		# typed var (must check before plain var)
+		match_result = _regex_typed_var.search(line)
+		if match_result:
+			properties.append(match_result.get_string(1))
+			typed_vars.append({
+				"name": match_result.get_string(1),
+				"type": match_result.get_string(2),
+				"line": line_idx
+			})
+			continue
+
+		# plain var
+		match_result = _regex_var.search(line)
+		if match_result:
+			properties.append(match_result.get_string(1))
+			continue
+
+		# for loop typed var
+		match_result = _regex_for_typed.search(lines[line_idx])  # Use original line for indentation
+		if match_result:
+			typed_vars.append({
+				"name": match_result.get_string(1),
+				"type": match_result.get_string(2),
+				"line": line_idx
+			})
+			continue
+
+	# Register class
+	var resolved_name := class_name_found if not class_name_found.is_empty() else file_path.get_file().get_basename()
+
+	_file_to_class[file_path] = resolved_name
+	if not class_name_found.is_empty():
+		_class_to_file[class_name_found] = file_path
+
+	if not extends_found.is_empty():
+		_inheritance[resolved_name] = extends_found
+
+	_class_members[resolved_name] = {
+		"methods": methods,
+		"properties": properties,
+		"signals": signals_list
+	}
+
+	if not typed_vars.is_empty():
+		_file_typed_vars[file_path] = typed_vars
+
+
+func _class_defines_symbol(class_name_to_check: String, symbol: String) -> bool:
+	if _class_members.has(class_name_to_check):
+		var members : Dictionary = _class_members[class_name_to_check]
+		if symbol in members["methods"]:
+			return true
+		if symbol in members["properties"]:
+			return true
+		if symbol in members["signals"]:
+			return true
+
+	# Check built-in
+	if ClassDB.class_exists(class_name_to_check):
+		if ClassDB.class_has_method(class_name_to_check, symbol):
+			return true
+		if ClassDB.class_has_signal(class_name_to_check, symbol):
+			return true
+
+	return false
+
+
+func get_parent_class(class_name_to_check: String) -> String:
+	return _get_parent_class(class_name_to_check)
+
+func _get_parent_class(class_name_to_check: String) -> String:
+	if _inheritance.has(class_name_to_check):
+		return _inheritance[class_name_to_check]
+
+	if ClassDB.class_exists(class_name_to_check):
+		var parent := ClassDB.get_parent_class(class_name_to_check)
+		return parent
+
+	return ""

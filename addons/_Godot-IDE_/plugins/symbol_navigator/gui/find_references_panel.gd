@@ -17,6 +17,9 @@ extends Control
 @export var match_mode_option : OptionButton = null
 @export var exclude_dirs_button : Button = null
 @export var highlight_style_option : OptionButton = null
+@export var check_types_check : CheckBox = null
+@export var origin_file_bar : LineEdit = null
+@export var annotate_check : CheckBox = null
 
 enum MatchMode {
 	WORD_BOUNDARY,    # Word boundary matching (default)
@@ -34,6 +37,21 @@ var _excluded_directories : Array[String] = []
 var _highlight_style : String = "dots"
 var _highlight_prefix : String = "·"
 var _highlight_suffix : String = "·"
+var _check_types : bool = false
+var _type_resolver = null
+var _type_filter = null
+var _annotate : bool = true
+
+# Reference classification icons
+const ICON_METHOD := preload("res://addons/_Godot-IDE_/shared_resources/MemberMethod.svg")
+const ICON_STATIC := preload("res://addons/_Godot-IDE_/shared_resources/static.svg")
+const ICON_SIGNAL := preload("res://addons/_Godot-IDE_/shared_resources/MemberSignal.svg")
+const ICON_PROPERTY := preload("res://addons/_Godot-IDE_/shared_resources/MemberProperty.svg")
+const ICON_CONSTANT := preload("res://addons/_Godot-IDE_/shared_resources/MemberConstant.svg")
+const ICON_ANNOTATION := preload("res://addons/_Godot-IDE_/shared_resources/MemberAnnotation.svg")
+const ICON_OVERRIDE := preload("res://addons/_Godot-IDE_/shared_resources/MethodOverride.svg")
+const TYPE_RESOLVER := preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/type_resolver.gd")
+const TYPE_FILTER := preload("res://addons/_Godot-IDE_/plugins/symbol_navigator/type_filter.gd")
 
 func _ready() -> void:
 	# Initialize components and connections
@@ -67,6 +85,13 @@ func _ready() -> void:
 	if highlight_style_option:
 		highlight_style_option.item_selected.connect(_on_highlight_style_changed)
 		_setup_highlight_style_options()
+	if check_types_check:
+		check_types_check.toggled.connect(_on_check_types_toggled)
+	if annotate_check:
+		annotate_check.toggled.connect(_on_annotate_toggled)
+	
+	# Auto-populate origin file with current script
+	_update_origin_file()
 	
 	# Configure tree columns
 	if results_tree:
@@ -111,6 +136,21 @@ func _load_configuration() -> void:
 	_update_highlight_markers()
 	if highlight_style_option:
 		highlight_style_option.select(_get_style_index(_highlight_style))
+	
+	# Load check types setting
+	var saved_check_types = IDE.get_config("symbol_navigator", "check_types")
+	if saved_check_types is bool:
+		_check_types = saved_check_types
+
+	if check_types_check:
+		check_types_check.set_pressed_no_signal(_check_types)
+	
+	var saved_annotate = IDE.get_config("symbol_navigator", "annotate")
+	if saved_annotate is bool:
+		_annotate = saved_annotate
+
+	if annotate_check:
+		annotate_check.set_pressed_no_signal(_annotate)
 
 func _ensure_components_initialized() -> void:
 	"""Ensure all exported components are properly initialized"""
@@ -136,6 +176,8 @@ func _ensure_components_initialized() -> void:
 		exclude_dirs_button = _find_component_robust("ExcludeDirsButton", Button)
 	if not highlight_style_option:
 		highlight_style_option = _find_component_robust("HighlightStyleOption", OptionButton)
+	if not check_types_check:
+		check_types_check = _find_component_robust("CheckTypesCheck", CheckBox)
 	
 	# Only log if critical components are missing
 	var missing_components = []
@@ -276,6 +318,8 @@ func search_symbol(symbol: String) -> void:
 	if search_bar:
 		search_bar.text = symbol
 	
+	_update_origin_file()
+	
 	# Ensure components are ready before search
 	_ensure_components_initialized()
 	
@@ -300,6 +344,8 @@ func _on_clear_pressed() -> void:
 	if search_bar:
 		search_bar.clear()
 		search_bar.grab_focus()
+	if origin_file_bar:
+		origin_file_bar.clear()
 	_update_status("Cleared")
 	_update_results_info("Enter a symbol to search")
 
@@ -508,6 +554,10 @@ func _perform_search() -> void:
 	
 	# Perform the actual search
 	_search_in_project()
+	
+	# Apply type filtering if enabled
+	if _check_types and !_current_symbol.is_empty():
+		_apply_type_filter()
 	
 	# Update UI and show results
 	_display_results()
@@ -749,19 +799,49 @@ func _display_results() -> void:
 	_update_results_info("%d references in %d files" % [total_refs, total_files])
 	
 	# Create tree structure for navigation
+	var origin_file := _get_origin_file()
+	var origin_class := _get_class_name_for_file(origin_file) if !origin_file.is_empty() else ""
+	
 	for file_path in file_groups.keys():
 		var file_item = root.create_child()
 		var file_name = file_path.get_file()
 		var reference_count = file_groups[file_path].size()
 		
+		# Determine file's class relationship to origin
+		var file_class := _get_class_name_for_file(file_path)
+		var file_extends := _get_extends_for_file(file_path)
+		var relationship := ""
+		if _annotate:
+			if file_path == origin_file:
+				relationship = " [origin]"
+			elif !origin_class.is_empty():
+				if !file_class.is_empty() and _is_parent_class(file_class, origin_class):
+					relationship = " [parent]"
+				elif !file_class.is_empty() and _is_parent_class(origin_class, file_class):
+					relationship = " [inherited]"
+				elif !file_class.is_empty() and _is_sibling_class(file_class, origin_class):
+					relationship = " [sibling]"
+				elif file_class.is_empty() and !file_extends.is_empty():
+					if _extends_chain_contains(file_path, origin_class):
+						relationship = " [parent]"
+		
 		# File header in navigation tree
-		file_item.set_text(0, "📁 %s (%d)" % [file_name, reference_count])
+		file_item.set_text(0, "📁 %s (%d)%s" % [file_name, reference_count, relationship])
 		file_item.set_text(1, "")
 		file_item.set_metadata(0, {"type": "file", "path": file_path})
 		
 		# File item styling
 		file_item.set_selectable(0, false)
-		file_item.set_custom_color(0, Color(0.8, 0.9, 1.0))
+		if relationship == " [parent]":
+			file_item.set_custom_color(0, Color(0.6, 0.8, 1.0))
+		elif relationship == " [inherited]":
+			file_item.set_custom_color(0, Color(0.6, 1.0, 0.8))
+		elif relationship == " [sibling]":
+			file_item.set_custom_color(0, Color(0.9, 0.7, 1.0))
+		elif relationship == " [origin]":
+			file_item.set_custom_color(0, Color(1.0, 0.9, 0.6))
+		else:
+			file_item.set_custom_color(0, Color(0.8, 0.9, 1.0))
 		file_item.set_collapsed(false)
 		
 		# Add individual references
@@ -769,14 +849,27 @@ func _display_results() -> void:
 			var ref_item = file_item.create_child()
 			var line_content = result.get("line_content", "")
 			var truncated_content = _truncate_line_content(line_content, 80)
-			# Apply symbol highlighting to the tree item text using simple text markers
 			var highlighted_content = _highlight_symbol_with_text_markers(truncated_content, _current_symbol)
+			
+			var ref_tag := ""
+			if _annotate:
+				ref_tag = _classify_reference(line_content, _current_symbol)
+			
 			ref_item.set_text(0, "  → Line %d: %s" % [result["line_number"], highlighted_content])
 			ref_item.set_text(1, str(result["line_number"]))
 			ref_item.set_metadata(0, result)
 			
-			# Reference item styling
-			ref_item.set_custom_color(0, Color(0.9, 0.9, 0.9))
+			# Set icon based on classification
+			if _annotate and !ref_tag.is_empty():
+				var icon : Texture = _get_classification_icon(ref_tag)
+				if icon:
+					ref_item.set_icon(0, icon)
+			
+			# Reference item styling based on classification
+			if _annotate:
+				ref_item.set_custom_color(0, _get_classification_color(ref_tag))
+			else:
+				ref_item.set_custom_color(0, Color(0.9, 0.9, 0.9))
 			ref_item.set_custom_color(1, Color(0.8, 0.8, 0.6))
 	
 	# Force tree update
@@ -990,6 +1083,357 @@ func _highlight_symbol_in_line(line: String, symbol: String) -> String:
 	
 	var highlighted = regex.sub(line, "%s%s%s" % [_highlight_prefix, symbol, _highlight_suffix], true)
 	return highlighted
+
+func _on_check_types_toggled(pressed: bool) -> void:
+	IDE.set_config("symbol_navigator", "check_types", pressed)
+	if not _current_symbol.is_empty():
+		_perform_search()
+
+func _on_annotate_toggled(pressed: bool) -> void:
+	IDE.set_config("symbol_navigator", "annotate", pressed)
+	if not _current_symbol.is_empty():
+		_perform_search()
+
+func _update_origin_file() -> void:
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor:
+		var current_script := script_editor.get_current_script()
+		if current_script and origin_file_bar:
+			# Show class_name if available, otherwise show file path
+			if current_script is GDScript:
+				var source : String = current_script.source_code
+				var regex := RegEx.new()
+				regex.compile("^class_name\\s+(\\w+)")
+				var result := regex.search(source)
+				if result:
+					origin_file_bar.text = result.get_string(1)
+					return
+			origin_file_bar.text = current_script.resource_path
+
+func _get_origin_file() -> String:
+	if origin_file_bar and !origin_file_bar.text.strip_edges().is_empty():
+		var input := origin_file_bar.text.strip_edges()
+		# If it looks like a res:// path, use directly
+		if input.begins_with("res://"):
+			return input
+		# Otherwise treat as class name and resolve to file path
+		return _resolve_class_name_to_path(input)
+	var script_editor := EditorInterface.get_script_editor()
+
+	if script_editor:
+		var current_script := script_editor.get_current_script()
+		if current_script:
+			return current_script.resource_path
+
+	return ""
+
+func _resolve_class_name_to_path(class_name_input: String) -> String:
+	# Check if it's a built-in Godot class
+	if ClassDB.class_exists(class_name_input):
+		return class_name_input
+
+	# Search project files for matching class_name
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs:
+		var result := _find_class_in_directory(fs.get_filesystem(), class_name_input)
+		if !result.is_empty():
+			return result
+
+	return ""
+
+func _find_class_in_directory(dir: EditorFileSystemDirectory, target_class: String) -> String:
+	for i in range(dir.get_file_count()):
+		var file_path := dir.get_file_path(i)
+
+		if file_path.ends_with(".gd"):
+			var file := FileAccess.open(file_path, FileAccess.READ)
+			if file:
+				# Only check first 20 lines for class_name
+				var lines_checked := 0
+				while !file.eof_reached() and lines_checked < 20:
+					var line := file.get_line().strip_edges()
+					if line.begins_with("class_name"):
+						var parts := line.split(" ", false, 2)
+						if parts.size() >= 2 and parts[1].strip_edges() == target_class:
+							file.close()
+							return file_path
+					lines_checked += 1
+				file.close()
+
+	for i in range(dir.get_subdir_count()):
+		var result := _find_class_in_directory(dir.get_subdir(i), target_class)
+		if !result.is_empty():
+			return result
+
+	return ""
+
+func _apply_type_filter() -> void:
+	if _type_resolver == null:
+		_type_resolver = TYPE_RESOLVER.new()
+
+	if _type_filter == null:
+		_type_filter = TYPE_FILTER.new()
+	
+	if !_type_resolver.is_built():
+		_update_status("Building type map...")
+		_type_resolver.build_type_map()
+	
+	var current_file := _get_origin_file()
+	print("[Type Filter] Origin file: ", current_file)
+	
+	var origin_type : String = _type_resolver.find_origin_type(_current_symbol, current_file)
+	print("[Type Filter] Origin type for '%s': '%s'" % [_current_symbol, origin_type])
+	if origin_type.is_empty():
+		_update_status("Could not determine origin type for '%s'" % _current_symbol)
+		return
+	
+	var before_count := _search_results.size()
+	var filtered : Array[Dictionary] = _type_filter.filter_results(_search_results, _current_symbol, origin_type, _type_resolver)
+	print("[Type Filter] Before: %d, After: %d" % [before_count, filtered.size()])
+	_search_results = filtered
+
+func _classify_reference(line_content: String, symbol: String) -> String:
+	# Classify a reference by its declaration type.
+	var trimmed := line_content.strip_edges()
+	var escaped := _escape_regex_string(symbol)
+	var regex := RegEx.new()
+	
+	# Static method
+	if regex.compile("^static\\s+func\\s+" + escaped + "\\s*\\(") == OK and regex.search(trimmed):
+		return "static_method"
+	# Function definition
+	if regex.compile("^func\\s+" + escaped + "\\s*\\(") == OK and regex.search(trimmed):
+		return "method"
+	# Signal declaration
+	if regex.compile("^signal\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "signal"
+	# Constant
+	if regex.compile("^const\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "constant"
+	# @export var
+	if regex.compile("^@export.*\\bvar\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "export"
+	# @onready var
+	if regex.compile("^@onready\\s+var\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "onready"
+	# Static var
+	if regex.compile("^static\\s+var\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "static_var"
+	# Plain var
+	if regex.compile("^var\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "property"
+	# Enum
+	if regex.compile("^enum\\s+" + escaped + "\\b") == OK and regex.search(trimmed):
+		return "constant"
+	return ""
+
+func _get_classification_icon(ref_tag: String) -> Texture:
+	match ref_tag:
+		"method":
+			return ICON_METHOD
+		"static_method":
+			return ICON_STATIC
+		"static_var":
+			return ICON_STATIC
+		"signal":
+			return ICON_SIGNAL
+		"property":
+			return ICON_PROPERTY
+		"constant":
+			return ICON_CONSTANT
+		"export":
+			return ICON_ANNOTATION
+		"onready":
+			return ICON_ANNOTATION
+
+	return null
+
+func _get_classification_color(ref_tag: String) -> Color:
+	match ref_tag:
+		"method":
+			return Color(1.0, 0.8, 0.5)
+		"static_method":
+			return Color(0.8, 0.7, 1.0)
+		"signal":
+			return Color(0.7, 0.8, 1.0)
+		"property":
+			return Color(0.8, 1.0, 0.6)
+		"static_var":
+			return Color(0.8, 0.7, 1.0)
+		"constant":
+			return Color(0.9, 0.6, 0.6)
+		"export":
+			return Color(0.6, 0.9, 0.8)
+		"onready":
+			return Color(0.6, 0.9, 0.8)
+
+	return Color(0.9, 0.9, 0.9)
+
+func _get_class_name_for_file(file_path: String) -> String:
+	# Get the class_name from a .gd file. Returns empty if no class_name is declared.
+	if file_path.is_empty() or !file_path.ends_with(".gd"):
+		return ""
+
+	if !FileAccess.file_exists(file_path):
+		return ""
+
+	var file : FileAccess = FileAccess.open(file_path, FileAccess.READ)
+
+	if !file:
+		print("Error: Cannot open file %s for class_name lookup" % file_path.get_file())
+		return ""
+
+	var lines_checked := 0
+
+	while !file.eof_reached() and lines_checked < 30:
+		var line : String = file.get_line().strip_edges()
+		if line.begins_with("class_name "):
+			var parts : PackedStringArray = line.split(" ", false, 2)
+			if parts.size() >= 2:
+				file.close()
+				return parts[1].strip_edges()
+		lines_checked += 1
+
+	file.close()
+	return ""
+
+func _get_extends_for_file(file_path: String) -> String:
+	# Get the extends value from a .gd file.
+	if file_path.is_empty() or !file_path.ends_with(".gd"):
+		return ""
+
+	if !FileAccess.file_exists(file_path):
+		return ""
+
+	var file : FileAccess = FileAccess.open(file_path, FileAccess.READ)
+
+	if !file:
+		print("Error: Cannot open file %s for extends lookup" % file_path.get_file())
+		return ""
+
+	var lines_checked := 0
+
+	while !file.eof_reached() and lines_checked < 30:
+		var line : String = file.get_line().strip_edges()
+
+		if line.begins_with("extends "):
+			var parts : PackedStringArray = line.split(" ", false, 2)
+			if parts.size() >= 2:
+				file.close()
+				return parts[1].strip_edges()
+
+		lines_checked += 1
+
+	file.close()
+	return ""
+
+func _extends_chain_contains(file_path: String, target_class: String) -> bool:
+	# Check if a file's extends chain includes the target class (walks full depth).
+	var current_extends : String = _get_extends_for_file(file_path)
+	var visited : Dictionary = {}
+
+	while !current_extends.is_empty() and !visited.has(current_extends):
+		visited[current_extends] = true
+
+		if current_extends == target_class:
+			return true
+
+		if _is_parent_class(target_class, current_extends):
+			return true
+
+		if ClassDB.class_exists(current_extends):
+			if ClassDB.class_exists(target_class):
+				return ClassDB.is_parent_class(current_extends, target_class)
+			return false
+
+		current_extends = _get_extends_for_class(current_extends)
+
+	return false
+
+func _is_parent_class(parent: String, child: String) -> bool:
+	# Check if parent is an ancestor of child (custom classes + ClassDB).
+	if parent == child:
+		return false
+		
+	if ClassDB.class_exists(parent) and ClassDB.class_exists(child):
+		return ClassDB.is_parent_class(child, parent)
+
+	var current : String = child
+	var visited : Dictionary = {}
+
+	while !current.is_empty() and !visited.has(current):
+		visited[current] = true
+		var parent_class : String = _get_extends_for_class(current)
+
+		if parent_class == parent:
+			return true
+
+		if ClassDB.class_exists(parent_class) and ClassDB.class_exists(parent):
+			return ClassDB.is_parent_class(parent_class, parent)
+
+		current = parent_class
+
+	return false
+
+func _is_sibling_class(class_a: String, class_b: String) -> bool:
+	# Siblings share a common custom parent (not built-in).
+	if class_a.is_empty() or class_b.is_empty() or class_a == class_b:
+		return false
+
+	var parent_a : String = _get_extends_for_class(class_a)
+	var parent_b : String = _get_extends_for_class(class_b)
+
+	if parent_a.is_empty() or parent_b.is_empty():
+		return false
+
+	if ClassDB.class_exists(parent_a):
+		return false
+
+	return parent_a == parent_b
+
+func _get_extends_for_class(class_name_input: String) -> String:
+	# Find what a custom class extends by searching project files.
+	if ClassDB.class_exists(class_name_input):
+		return ClassDB.get_parent_class(class_name_input)
+	var fs : EditorFileSystem = EditorInterface.get_resource_filesystem()
+	if !fs:
+		return ""
+	return _find_extends_in_directory(fs.get_filesystem(), class_name_input)
+
+func _find_extends_in_directory(dir: EditorFileSystemDirectory, target_class: String) -> String:
+	for i in range(dir.get_file_count()):
+		var file_path : String = dir.get_file_path(i)
+
+		if file_path.ends_with(".gd"):
+			var file : FileAccess = FileAccess.open(file_path, FileAccess.READ)
+
+			if file:
+				var found_class := ""
+				var found_extends := ""
+				var lines_checked := 0
+
+				while !file.eof_reached() and lines_checked < 20:
+					var line : String = file.get_line().strip_edges()
+					if line.begins_with("class_name "):
+						var parts : PackedStringArray = line.split(" ", false, 2)
+						if parts.size() >= 2:
+							found_class = parts[1].strip_edges()
+					elif line.begins_with("extends "):
+						var parts : PackedStringArray = line.split(" ", false, 2)
+						if parts.size() >= 2:
+							found_extends = parts[1].strip_edges()
+					lines_checked += 1
+
+				file.close()
+				if found_class == target_class and !found_extends.is_empty():
+					return found_extends
+
+	for i in range(dir.get_subdir_count()):
+		var result : String = _find_extends_in_directory(dir.get_subdir(i), target_class)
+		if !result.is_empty():
+			return result
+
+	return ""
 
 func _on_item_activated() -> void:
 	var selected = results_tree.get_selected()
